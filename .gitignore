@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.log
+german_healthcare_leads.json
+.DS_Store
