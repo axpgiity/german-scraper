@@ -5,6 +5,7 @@
   "description": "Local Puppeteer scraper for German healthcare staffing leads from Indeed.",
   "scripts": {
     "scrape": "tsx scrapeIndeedPflege.ts",
+    "scrape:drivers": "tsx scrapeGermanDrivers.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
