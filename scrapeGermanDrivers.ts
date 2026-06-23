@@ -277,11 +277,28 @@ async function newPage(browser: Browser): Promise<Page> {
 async function isBlocked(page: Page): Promise<boolean> {
   try {
     const bodyText = (await page.evaluate(() => document.body?.innerText ?? "")).toLowerCase();
-    return /captcha|verify you are human|zugriff verweigert|access denied|unusual traffic|sicherheitsfrage/.test(
+    return /captcha|verify you are human|zugriff verweigert|access denied|unusual traffic|sicherheitsfrage|ip-bereich vorübergehend gesperrt|ip-bereich.*gesperrt|temporarily blocked/.test(
       bodyText
     );
   } catch {
     return false;
+  }
+}
+
+function isLikelySearchOrCategoryPage(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const normalized = `${parsed.hostname}${parsed.pathname}`.toLowerCase();
+
+    if (/kleinanzeigen\.de\/s-/.test(normalized) && !/kleinanzeigen\.de\/s-anzeige\//.test(normalized)) {
+      return true;
+    }
+
+    return /\/search|\/suche|\/jobsuche\/suche|\/jobs(?:\/)?$|\/stellenangebote|\/stellenanzeigen|\/jobangebote|\/anzeigen(?:\/)?$|\/k0(?:c\d+)?$/.test(
+      parsed.pathname.toLowerCase()
+    );
+  } catch {
+    return true;
   }
 }
 
@@ -324,6 +341,66 @@ async function searchDuckDuckGo(page: Page, query: string): Promise<SearchResult
   }
 }
 
+async function searchBing(page: Page, query: string): Promise<SearchResult[]> {
+  const searchTexts = [
+    `"${query}" Deutschland Telefon WhatsApp Kontakt -stellenangebot -"fahrer gesucht" -"wir suchen"`,
+    `site:kleinanzeigen.de/s-anzeige "${query}" Fahrer Telefon WhatsApp`,
+    `site:markt.de "${query}" Fahrer Telefon WhatsApp`,
+    `site:quoka.de "${query}" Fahrer Telefon WhatsApp`,
+    `site:facebook.com/groups "${query}" Fahrer WhatsApp Telefon`,
+  ];
+
+  try {
+    const allResults: SearchResult[] = [];
+
+    for (const searchText of searchTexts) {
+      const searchUrl = new URL("https://www.bing.com/search");
+      searchUrl.searchParams.set("q", searchText);
+
+      await page.goto(searchUrl.toString(), { waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS });
+      if (await isBlocked(page)) {
+        console.warn(`Bing appears blocked for query "${query}".`);
+        continue;
+      }
+
+      const results = await page.evaluate(() => {
+        const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>("li.b_algo h2 a, h2 a"));
+        return anchors.map((anchor) => {
+          const container = anchor.closest("li.b_algo") || anchor.closest("li") || anchor.parentElement;
+          const snippet =
+            container?.querySelector(".b_caption p")?.textContent ||
+            container?.querySelector("p")?.textContent ||
+            "";
+          return {
+            title: anchor.textContent ?? "",
+            url: anchor.href,
+            snippet,
+          };
+        });
+      });
+
+      allResults.push(
+        ...results.map((result) => ({
+          title: cleanText(result.title),
+          url: decodeSearchRedirect(result.url),
+          snippet: cleanText(result.snippet),
+          searchQuery: query,
+        }))
+      );
+
+      await sleep(600);
+    }
+
+    return allResults
+      .filter((result) => result.url && !/bing\.com\/search|microsoft\.com/.test(result.url))
+      .filter((result, index, arr) => arr.findIndex((item) => item.url === result.url) === index)
+      .slice(0, MAX_RESULTS_PER_QUERY);
+  } catch (error) {
+    console.warn(`Bing search failed for "${query}": ${(error as Error).message}`);
+    return [];
+  }
+}
+
 function decodeDuckDuckGoRedirect(url: string): string {
   try {
     const parsed = new URL(url);
@@ -332,6 +409,31 @@ function decodeDuckDuckGoRedirect(url: string): string {
   } catch {
     return normalizeUrl(url);
   }
+}
+
+function decodeBingRedirect(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const encoded = parsed.searchParams.get("u");
+    if (!encoded) {
+      return normalizeUrl(url);
+    }
+
+    const trimmed = encoded.startsWith("a1") ? encoded.slice(2) : encoded;
+    const decoded = Buffer.from(trimmed, "base64").toString("utf8");
+    return normalizeUrl(decoded || url);
+  } catch {
+    return normalizeUrl(url);
+  }
+}
+
+function decodeSearchRedirect(url: string): string {
+  const decodedDuck = decodeDuckDuckGoRedirect(url);
+  if (!/bing\.com\/ck\/a/i.test(decodedDuck)) {
+    return decodedDuck;
+  }
+
+  return decodeBingRedirect(decodedDuck);
 }
 
 async function extractPageText(page: Page): Promise<{ title: string; text: string }> {
@@ -401,7 +503,11 @@ function extractCandidateFromText(
 
 async function scrapeCandidatePage(browser: Browser, result: SearchResult): Promise<CandidateExtraction> {
   const page = await newPage(browser);
-  const targetUrl = decodeDuckDuckGoRedirect(result.url);
+  const targetUrl = decodeSearchRedirect(result.url);
+
+  if (isLikelySearchOrCategoryPage(targetUrl)) {
+    return { candidate: null, reasonSkipped: "Search/category page, not an individual candidate listing" };
+  }
 
   try {
     await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS });
@@ -458,7 +564,10 @@ async function main(): Promise<void> {
     try {
       for (const query of SEARCH_QUERIES) {
         await sleep(randomDelayMs());
-        const results = await searchDuckDuckGo(searchPage, query);
+        let results = await searchDuckDuckGo(searchPage, query);
+        if (results.length === 0) {
+          results = await searchBing(searchPage, query);
+        }
         allSearchResults.push(...results);
         console.log(`Search "${query}": ${results.length} result URLs`);
       }
@@ -469,7 +578,7 @@ async function main(): Promise<void> {
     const uniqueResults = unique(
       allSearchResults.map((result) => ({
         ...result,
-        url: decodeDuckDuckGoRedirect(result.url),
+        url: decodeSearchRedirect(result.url),
       }))
     ).filter((result, index, arr) => arr.findIndex((item) => item.url === result.url) === index);
 
